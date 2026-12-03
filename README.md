@@ -4,6 +4,8 @@ A polyphonic wavetable synthesizer that runs entirely in the browser. No plugins
 
 **▶ Play it now: [flaviozantut.github.io/sonvalt](https://flaviozantut.github.io/sonvalt/)**. Click **Power on**, then play with your computer keyboard or a MIDI controller.
 
+![Sonvalt playing the "Spectral Drift" preset](docs/screenshot.png)
+
 ## Features
 
 **Oscillators**
