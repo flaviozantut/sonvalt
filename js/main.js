@@ -1,6 +1,6 @@
 // Sonvalt — main thread: layout, state, audio graph, visuals, input.
 import {
-  PARAMS, SOURCES, DESTS, FX_DESTS, ALL_DESTS, defaults, isFx, fromNorm,
+  PARAMS, SOURCES, DESTS, FX_DESTS, ALL_DESTS, defaults, isFx, fromNorm, paramLabel,
 } from './params.js';
 import {
   getTable, getFrames, tableFromSamples, tableFromFrames, TABLE_NAMES, TSIZE, isBuiltin,
@@ -8,10 +8,19 @@ import {
 } from './wavetables.js';
 import { FXRack, FX_IDS, FX_NAMES } from './fx.js';
 import { FACTORY } from './presets.js';
-import { Knob, setupCanvas } from './ui.js';
+import { Knob, setupCanvas, fillSelect, popup } from './ui.js';
+import { encodeWav, trimSilence, toMono, joinChunks, peakDb } from './wav.js';
 import { openEditor } from './wtedit.js';
 import { SeqEditor, emptySeq } from './seq.js';
 import { openBrowser } from './browser.js';
+import { sanitizePreset, MAX_TUNING_TEXT } from './preset-schema.js';
+import { parseScl, parseKbm, buildFreqTable } from './tuning.js';
+import { openPresetStore, storageInfo } from './storage.js';
+import { createHistory } from './history.js';
+import { ClockFollower } from './midiclock.js';
+import { getSettings, setSetting } from './settings.js';
+import { mutate, randomize, GROUPS } from './random.js';
+import { compactPreset, encodeShare, decodeShare, SHARE_PREFIX } from './share.js';
 
 // One-time migration of data saved under the project's previous name.
 for (const k of ['userPresets', 'midiMap']) {
@@ -34,7 +43,8 @@ const TAU = Math.PI * 2;
 const k = (id, cls = '', label = '') => `<div class="knob ${cls}" data-p="${id}"${label ? ` data-label="${label}"` : ''}></div>`;
 const s = (id, cls = '') => `<select class="${cls}" data-p="${id}"></select>`;
 const t = (id, label = '', cls = '') => `<button class="tog ${cls}" data-p="${id}">${label}</button>`;
-const src = (id, label) => `<span class="src" draggable="true" data-src="${id}" title="Drag onto a knob to modulate it">⠿ ${label}</span>`;
+const src = (id, label) => `<span class="src" draggable="true" data-src="${id}" role="button" tabindex="0" aria-pressed="false"
+  aria-label="Modulation source ${label}: press Enter, then a knob" title="Drag onto a knob to modulate it — or tap/Enter here, then tap/Enter a knob">⠿ ${label}</span>`;
 
 function oscPanel(o) {
   const O = o.toUpperCase();
@@ -118,13 +128,17 @@ function buildLayout() {
   <header>
     <div class="logo">SONVALT<small>wavetable synth</small></div>
     <div class="presets">
+      <button class="btn" id="undoBtn" title="Nothing to undo" aria-label="Undo" disabled>↶</button>
+      <button class="btn" id="redoBtn" title="Nothing to redo" aria-label="Redo" disabled>↷</button>
       <button class="btn" id="pPrev" title="Previous preset">◀</button>
       <select id="presetSel"></select>
       <button class="btn" id="pNext" title="Next preset">▶</button>
       <button class="btn" id="pBrowse" title="Browse presets by tag">Browse</button>
       <button class="btn" id="pSave">Save</button>
-      <button class="btn" id="pExport">Export</button>
-      <button class="btn" id="pImport">Import</button>
+      <button class="btn" id="pShare" title="Copy a link to this sound">Share</button>
+      <button class="btn" id="pFile" aria-haspopup="menu" title="Export or import a preset file">File ▾</button>
+      <button class="btn" id="diceBtn" title="Mutate or randomize the sound" aria-haspopup="dialog" aria-expanded="false">🎲</button>
+      <button class="btn rec" id="recBtn" title="Record the output to a WAV file" aria-pressed="false">● REC</button>
       <input type="file" id="importFile" accept=".json,application/json" hidden>
       <input type="file" id="wavFile" accept="audio/*,.wav" hidden>
       <input type="file" id="smpFile" accept="audio/*" hidden>
@@ -215,6 +229,13 @@ function buildLayout() {
           </div>
         </div>
         <canvas id="seqRoll" title="Click/drag to toggle notes"></canvas>
+        <div class="seq-lanes" role="tablist" aria-label="Step lane">
+          <button class="chip on" data-lane="vel" role="tab" aria-selected="true">Velocity</button>
+          <button class="chip" data-lane="gate" role="tab" aria-selected="false">Gate</button>
+          <button class="chip" data-lane="prob" role="tab" aria-selected="false">Chance</button>
+          <button class="chip" data-lane="ratchet" role="tab" aria-selected="false">Ratchet</button>
+          <button class="chip" data-lane="slide" role="tab" aria-selected="false">Slide</button>
+        </div>
         <canvas id="seqVel" title="Drag to set step velocity"></canvas>
         <p class="hint"><b>Arpeggiator</b>: hold a chord. <b>Sequencer</b>: notes play relative to the lowest held key (row 0 = the key you hold); with <b>Latch</b> on it runs without keys, from C4. Rates follow the BPM on the Global page.</p>
       </div>
@@ -235,15 +256,24 @@ function buildLayout() {
 
     <section class="page" id="tab-global">
       <div class="global-grid">
-        <div class="panel"><div class="ph"><span class="title">TEMPO</span></div><div class="krow">${k('g_bpm', 'lg')}</div></div>
+        <div class="panel"><div class="ph"><span class="title">TEMPO</span></div><div class="krow">${k('g_bpm', 'lg')}</div>
+          <div class="col gap"><span class="mini">Clock</span><select id="clockSrc"><option value="internal">Internal</option><option value="midi">MIDI clock</option></select>
+          <span class="mini" id="clockInfo" aria-live="polite"></span></div></div>
+        <div class="panel"><div class="ph"><span class="title">TUNING</span></div>
+          <div class="col gap">
+            <div class="row gap"><button class="btn sm" id="sclBtn">Load .scl</button><button class="btn sm" id="kbmBtn">Load .kbm</button><button class="btn sm" id="tetBtn">12-TET</button></div>
+            <span class="mini" id="tuningInfo">12-TET (standard)</span>
+            <input type="file" id="sclFile" accept=".scl,text/plain" hidden><input type="file" id="kbmFile" accept=".kbm,text/plain" hidden>
+          </div></div>
         <div class="panel"><div class="ph"><span class="title">ENGINE</span></div>
           <div class="col gap"><span class="mini">Oscillator quality</span>${s('g_quality')}<span class="mini">DSP engine</span>${s('g_engine')}<span class="mini" id="engineInfo"></span></div></div>
         <div class="panel"><div class="ph"><span class="title">MPE</span>${t('g_mpe', 'Enable', 'chip')}</div><div class="krow">${k('g_mpebend')}</div>
           <p class="mini">Channel 1 = master, 2–16 = per-note bend, pressure and slide (CC74).</p></div>
         <div class="panel"><div class="ph"><span class="title">MIDI</span></div><div id="midiStatus" class="midi">Not connected</div>
+          <label class="mini chk"><input type="checkbox" id="pcToggle"> Program Change selects presets</label>
           <div class="ph" style="margin-top:8px"><span class="title">CC MAP</span></div><div id="ccMap" class="midi"></div></div>
         <div class="panel"><div class="ph"><span class="title">APP</span></div>
-          <button class="btn" id="installBtn" disabled>Install app</button><p class="mini" id="pwaInfo">Works offline once loaded.</p></div>
+          <button class="btn" id="installBtn" disabled>Install app</button><p class="mini" id="pwaInfo">Works offline once loaded.</p><p class="mini" id="storageInfo"></p></div>
         <div class="panel help">
           <div class="ph"><span class="title">HOW TO PLAY</span></div>
           <ul>
@@ -286,6 +316,7 @@ const state = {
   seq: emptySeq(),
   fxOrder: FX_IDS.slice(),
   sample: null,
+  tuning: null,   // { scl, kbm } Scala text, or null for 12-TET
 };
 const builtinSample = makeDefaultSample(48000);
 state.sample = builtinSample;
@@ -306,10 +337,11 @@ const app = {
     if (!def) return;
     if (def.kind === 'knob') v = Math.max(def.min, Math.min(def.max, v));
     if (state.params[id] === v && fromUI) return;
+    if (fromUI) hist.relabel(paramLabel(id));
     state.params[id] = v;
     if (knobs[id]) knobs[id].forEach((kn) => kn.set(v));
     if (selects[id]) selects[id].forEach((el) => { el.value = String(v); });
-    if (toggles[id]) toggles[id].forEach((el) => el.classList.toggle('on', !!v));
+    if (toggles[id]) toggles[id].forEach((el) => { el.classList.toggle('on', !!v); el.setAttribute('aria-pressed', String(!!v)); });
     send({ type: 'params', values: { [id]: v } });
     if (fx && isFx(id)) fx.set(id, v);
     sideEffects(id);
@@ -328,14 +360,33 @@ const app = {
     app.matrixChanged();
   },
   matrixChanged() {
+    hist.relabel('Modulation');
     send({ type: 'matrix', rows: state.matrix });
     Object.values(knobs).flat().forEach((kn) => kn.renderMods());
     renderMatrix();
   },
-  readout(name, val) {
+  /** Shows a message in the header readout; `quiet` skips the screen-reader announcement (knob moves). */
+  readout(name, val, quiet) {
     $('#roName').textContent = name;
     $('#roVal').textContent = val;
+    if (!quiet) app.announce(`${name}: ${val}`);
   },
+  announce(text) {
+    const el = $('#srLive');
+    if (!el) return;
+    el.textContent = '';
+    // A fresh text node after a tick makes screen readers repeat identical messages.
+    setTimeout(() => { el.textContent = text; }, 30);
+  },
+  // Tap/keyboard modulation assignment (drag-and-drop does not work on touch screens).
+  armedSrc: null,
+  arm(srcId) {
+    app.armedSrc = app.armedSrc === srcId ? null : srcId;
+    $$('.src').forEach((el) => { const on = el.dataset.src === app.armedSrc; el.classList.toggle('armed', on); el.setAttribute('aria-pressed', String(on)); });
+    document.body.classList.toggle('dragging-mod', !!app.armedSrc);
+    if (app.armedSrc) app.readout(app.srcLabel(srcId), 'now tap or press Enter on a knob · Esc cancels');
+  },
+  disarm() { if (app.armedSrc) app.arm(app.armedSrc); },
   // MIDI learn
   learnTarget: null,
   midiMap: (() => { try { return JSON.parse(localStorage.getItem('sonvalt.midiMap')) || {}; } catch { return {}; } })(),
@@ -419,9 +470,9 @@ function updateOscCMode() {
 
 // ---------------------------------------------------------------- tables & samples
 function fillTableSelects() {
-  const names = [...TABLE_NAMES, ...customTables];
+  const options = [...TABLE_NAMES, ...customTables].map((n) => ({ value: n, text: n }));
   $$('.tblsel').forEach((el) => {
-    el.innerHTML = names.map((n) => `<option>${n}</option>`).join('');
+    fillSelect(el, [{ options }]);
     el.value = state.tables[el.dataset.osc];
   });
 }
@@ -429,6 +480,7 @@ function fillTableSelects() {
 const OSC_IDX = { a: 0, b: 1, c: 2 };
 function setTable(osc, name) {
   if (!TABLE_NAMES.includes(name) && !customTables.has(name)) name = 'Basic Shapes';
+  if (state.tables[osc] !== name) hist.relabel(`Osc ${osc.toUpperCase()} table`);
   state.tables[osc] = name;
   $$(`.tblsel[data-osc="${osc}"]`).forEach((el) => { el.value = name; });
   if (osc === 'c') { updateOscCTable(); return; }
@@ -500,11 +552,11 @@ function bindControls() {
       (knobs[id] ||= []).push(new Knob(el, def, app));
     } else if (def.kind === 'select' && el.tagName === 'SELECT') {
       el.innerHTML = def.options.map((o, i) => `<option value="${i}">${o}</option>`).join('');
-      el.addEventListener('change', () => app.setParam(id, Number(el.value)));
+      el.addEventListener('change', () => app.setParam(id, Number(el.value), true));
       el.title = def.label;
       (selects[id] ||= []).push(el);
     } else if (def.kind === 'toggle') {
-      el.addEventListener('click', (e) => { e.stopPropagation(); app.setParam(id, state.params[id] ? 0 : 1); });
+      el.addEventListener('click', (e) => { e.stopPropagation(); app.setParam(id, state.params[id] ? 0 : 1, true); });
       el.title = def.label;
       (toggles[id] ||= []).push(el);
     }
@@ -525,6 +577,7 @@ function bindControls() {
     const file = e.target.files[0];
     if (!file) return;
     const osc = e.target.dataset.osc;
+    const before = captureState();
     try {
       const buf = await decodeFile(file);
       const name = uniqueName('WAV: ' + file.name.replace(/\.[^.]+$/, ''));
@@ -532,6 +585,7 @@ function bindControls() {
       customTables.add(name);
       fillTableSelects();
       setTable(osc, name);
+      hist.record(`Osc ${osc.toUpperCase()} table`, before);
     } catch (err) {
       app.readout('WAV import failed', String(err.message || err));
     }
@@ -540,6 +594,7 @@ function bindControls() {
   $('#smpFile').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    const before = captureState();
     try {
       const buf = await decodeFile(file);
       let data = buf.getChannelData(0);
@@ -549,6 +604,7 @@ function bindControls() {
       setSample({ data, rate: buf.sampleRate, name: file.name.replace(/\.[^.]+$/, ''), root: 60 });
       if ((state.params.c_mode | 0) === 0) app.setParam('c_mode', 1);
       app.setParam('c_on', 1);
+      hist.record('Load sample', before);
       app.readout('Sample loaded', `${(data.length / buf.sampleRate).toFixed(1)} s`);
     } catch (err) {
       app.readout('Sample load failed', String(err.message || err));
@@ -556,8 +612,28 @@ function bindControls() {
   });
 
   // tabs
+  $('nav.tabs').setAttribute('role', 'tablist');
+  $$('nav.tabs button').forEach((b) => {
+    b.setAttribute('role', 'tab');
+    b.id = 'tabbtn-' + b.dataset.tab;
+    b.setAttribute('aria-controls', 'tab-' + b.dataset.tab);
+    b.setAttribute('aria-selected', String(b.classList.contains('active')));
+    const page = $('#tab-' + b.dataset.tab);
+    page?.setAttribute('role', 'tabpanel');
+    page?.setAttribute('aria-labelledby', b.id);
+  });
+  $('nav.tabs').addEventListener('keydown', (e) => {   // arrow keys move between tabs
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const tabs = $$('nav.tabs button'), i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    next.focus();
+    next.click();
+  });
   $$('nav.tabs button').forEach((b) => b.addEventListener('click', () => {
-    $$('nav.tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    $$('nav.tabs button').forEach((x) => { x.classList.toggle('active', x === b); x.setAttribute('aria-selected', String(x === b)); });
     $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + b.dataset.tab));
     ['wt-a', 'wt-b', 'wt-c', 'filter', 'env', 'lfo', 'seq'].forEach((d) => dirty.add(d));
   }));
@@ -567,6 +643,10 @@ function bindControls() {
 
   // drag sources
   $$('.src').forEach((el) => {
+    el.addEventListener('click', () => app.arm(el.dataset.src));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); app.arm(el.dataset.src); }
+    });
     el.addEventListener('dragstart', (e) => {
       app.dragSrc = el.dataset.src;
       e.dataTransfer.setData('text/plain', el.dataset.src);
@@ -651,17 +731,22 @@ function bindFxReorder() {
       if (after) idx++;
       order.splice(idx, 0, dragId);
       state.fxOrder = order;
+      hist.relabel('FX order');
       applyFxOrder();
     });
   });
 }
 
 // ---------------------------------------------------------------- arp / seq
-function sendSeq() { send({ type: 'seq', steps: state.seq }); }
+function sendSeq() { hist.relabel('Sequencer'); send({ type: 'seq', steps: state.seq }); }
 function bindSeq() {
   seqEditor = new SeqEditor($('#seqRoll'), $('#seqVel'),
     () => ({ steps: state.seq, count: state.params.seq_steps | 0, playStep: viz.step }),
     () => sendSeq());
+  $$('[data-lane]').forEach((b) => b.addEventListener('click', () => {
+    $$('[data-lane]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+    seqEditor.setLane(b.dataset.lane);
+  }));
   $$('[data-seq]').forEach((b) => b.addEventListener('click', () => {
     const n = state.params.seq_steps | 0;
     const a = b.dataset.seq;
@@ -669,8 +754,8 @@ function bindSeq() {
     if (a === 'random') {
       const scale = [0, 3, 5, 7, 10, 12, 15];
       state.seq = emptySeq().map((st, i) => (Math.random() < (i % 4 === 0 ? 0.9 : 0.55)
-        ? { notes: [scale[Math.floor(Math.random() * scale.length)] - (Math.random() < 0.2 ? 12 : 0)], vel: 0.5 + Math.random() * 0.5 }
-        : { notes: [], vel: 0.8 }));
+        ? { ...st, notes: [scale[Math.floor(Math.random() * scale.length)] - (Math.random() < 0.2 ? 12 : 0)], vel: 0.5 + Math.random() * 0.5 }
+        : st));
     }
     if (a === 'left' || a === 'right') {
       const part = state.seq.slice(0, n);
@@ -728,32 +813,97 @@ function renderCCMap() {
 }
 
 // ---------------------------------------------------------------- presets
-const USER_KEY = 'sonvalt.userPresets';
-const loadUser = () => { try { return JSON.parse(localStorage.getItem(USER_KEY)) || []; } catch { return []; } };
-const saveUser = (list) => {
-  try { localStorage.setItem(USER_KEY, JSON.stringify(list)); return true; } catch (err) {
-    app.readout('Save failed', 'browser storage is full — use Export');
+// User presets live in IndexedDB (see storage.js); `userPresets` is the in-memory copy the UI reads.
+let presetStore = null;
+let userPresets = [];
+const loadUser = () => userPresets;
+const sanitizeStored = (p) => sanitizePreset(p, { knownTables: (n) => customTables.has(n) });
+async function initUserPresets() {
+  presetStore = await openPresetStore({ sanitize: sanitizeStored });
+  userPresets = await presetStore.list();
+  const keep = presetList[curPreset]?.name;
+  refreshPresetList(keep);
+  storageInfo().then(showStorageInfo);
+}
+/** Runs a storage operation, refreshes the list and reports failures. Returns success. */
+async function storeOp(fn, selectName) {
+  try {
+    if (!presetStore) throw new Error('storage is still loading');
+    await fn(presetStore);
+    userPresets = await presetStore.list();
+    refreshPresetList(selectName);
+    storageInfo({ persist: true }).then(showStorageInfo);
+    return true;
+  } catch (err) {
+    app.readout('Save failed', err.message);
     return false;
   }
-};
+}
+function showStorageInfo(info) {
+  const el = $('#storageInfo');
+  if (!el || !info) return;
+  const mb = (b) => (b / 1048576).toFixed(b < 1048576 * 10 ? 1 : 0);
+  el.textContent = `${userPresets.length} user presets · ${mb(info.usage)} MB used of ${mb(info.quota)} MB`
+    + (info.persisted ? ' · persistent' : '') + (presetStore?.kind === 'localstorage' ? ' · localStorage fallback' : '');
+}
 let presetList = [];
+let sharedPreset = null;   // a preset opened from a link: playable, listed, not saved
 let curPreset = 0;
 
 function refreshPresetList(selectName) {
   const user = loadUser();
   presetList = [...FACTORY.map((p) => ({ ...p, factory: true })), ...user];
+  if (sharedPreset) presetList.push({ ...sharedPreset, shared: true });
   const sel = $('#presetSel');
   const groups = {};
   presetList.forEach((p, i) => {
-    const g = p.factory ? (p.tags?.[0] || 'Factory') : 'User';
-    (groups[g] ||= []).push(`<option value="${i}">${p.name}</option>`);
+    const g = p.shared ? 'Shared link' : p.factory ? (p.tags?.[0] || 'Factory') : 'User';
+    (groups[g] ||= []).push({ value: String(i), text: p.shared ? `★ ${p.name} (shared)` : p.name });
   });
-  sel.innerHTML = Object.entries(groups).map(([g, opts]) => `<optgroup label="${g}">${opts.join('')}</optgroup>`).join('');
+  fillSelect(sel, Object.entries(groups).map(([label, options]) => ({ label, options })));
   if (selectName) {
     const idx = presetList.findIndex((p) => p.name === selectName);
     if (idx >= 0) curPreset = idx;
   }
+  curPreset = Math.min(curPreset, presetList.length - 1);
   sel.value = String(curPreset);
+}
+
+/** Snapshot of everything that defines the sound, for undo. Big buffers are shared, not copied. */
+function captureState() {
+  return {
+    params: { ...state.params },
+    matrix: state.matrix.map((r) => ({ ...r })),
+    lfoPoints: state.lfoPoints.map((pts) => pts.map((q) => [...q])),
+    seq: state.seq.map((st) => ({ ...st, notes: [...st.notes] })),
+    fxOrder: state.fxOrder.slice(),
+    tables: { ...state.tables },
+    sample: state.sample,
+    tuning: state.tuning,
+  };
+}
+
+/** Makes `s` (a snapshot or a decoded preset) the current sound and syncs UI and engine. */
+function applyState(s) {
+  state.matrix = (s.matrix || []).map((r) => ({ bi: false, ...r }));
+  state.lfoPoints = [0, 1, 2, 3].map((i) => (s.lfoPoints && s.lfoPoints[i]) ? s.lfoPoints[i].map((q) => [...q]) : DEFAULT_LFO_PTS());
+  const empty = emptySeq();
+  state.seq = empty.map((e, i) => (s.seq && s.seq[i] ? { ...e, ...s.seq[i], notes: [...(s.seq[i].notes || [])] } : e));
+  state.fxOrder = s.fxOrder ? s.fxOrder.slice() : FX_IDS.slice();
+  const smp = s.sample || builtinSample;
+  if (smp !== state.sample) { state.sample = smp; spectralKey = null; send({ type: 'sample', data: smp.data, rate: smp.rate }); }
+  const params = { ...defaults(), ...(s.params || {}) };
+  for (const id in params) app.setParam(id, params[id]);
+  send({ type: 'params', values: state.params });
+  state.lfoPoints.forEach((pts, i) => send({ type: 'lfoPoints', idx: i, points: pts }));
+  sendSeq();
+  applyFxOrder();
+  setTable('a', s.tables?.a || 'Basic Shapes');
+  setTable('b', s.tables?.b || 'Basic Shapes');
+  setTable('c', s.tables?.c || 'Basic Shapes');
+  app.matrixChanged();
+  applyTuning(s.tuning || null);
+  ['lfo', 'seq', 'wt-c'].forEach((d) => dirty.add(d));
 }
 
 function loadPreset(p) {
@@ -762,25 +912,210 @@ function loadPreset(p) {
     if (!isBuiltin(name) && loadSerializedTable(name, obj)) customTables.add(name);
   }
   fillTableSelects();
-  const params = { ...defaults(), ...(p.params || {}) };
-  state.matrix = (p.matrix || []).map((r) => ({ bi: false, ...r }));
-  state.lfoPoints = [0, 1, 2, 3].map((i) => (p.lfoPoints && p.lfoPoints[i]) ? p.lfoPoints[i].map((q) => [...q]) : DEFAULT_LFO_PTS());
-  state.seq = p.seq ? p.seq.map((st) => ({ notes: [...(st.notes || [])], vel: st.vel ?? 0.8 })) : emptySeq();
-  while (state.seq.length < 32) state.seq.push({ notes: [], vel: 0.8 });
-  state.fxOrder = p.fxOrder ? p.fxOrder.slice() : FX_IDS.slice();
-  const smp = p.sample ? deserializeSample(p.sample) : builtinSample;
-  if (smp !== state.sample) { state.sample = smp; spectralKey = null; send({ type: 'sample', data: smp.data, rate: smp.rate }); }
-  for (const id in params) app.setParam(id, params[id]);
-  send({ type: 'params', values: state.params });
-  state.lfoPoints.forEach((pts, i) => send({ type: 'lfoPoints', idx: i, points: pts }));
-  sendSeq();
-  applyFxOrder();
-  setTable('a', p.tables?.a || 'Basic Shapes');
-  setTable('b', p.tables?.b || 'Basic Shapes');
-  setTable('c', p.tables?.c || 'Basic Shapes');
-  app.matrixChanged();
+  applyState({ ...p, sample: p.sample ? deserializeSample(p.sample) : builtinSample });
+  hist.relabel(`Preset ${p.name}`);
   app.readout('Preset', p.name);
-  ['lfo', 'seq', 'wt-c'].forEach((d) => dirty.add(d));
+}
+
+// ---------------------------------------------------------------- preset links
+async function sharePreset() {
+  const curP = presetList[curPreset];
+  const { data, dropped } = compactPreset(currentPreset(curP?.name || 'Sonvalt Preset', curP?.tags), {
+    defaults: defaults(), defaultLfo: DEFAULT_LFO_PTS(), fxOrder: FX_IDS,
+  });
+  const url = location.origin + location.pathname + await encodeShare(data);
+  const note = dropped.length ? `left out ${dropped.join(', ')} — use Export for the full preset` : '';
+  try {
+    if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+      await navigator.share({ title: `Sonvalt · ${data.name}`, url });
+      app.readout('Shared', note || data.name);
+    } else {
+      await navigator.clipboard.writeText(url);
+      app.readout('Link copied', note || `${url.length} characters`);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    prompt('Copy this link:', url);
+  }
+}
+/** Opens the preset in the URL fragment, if any, as the current (unsaved) sound. */
+async function openSharedFromHash() {
+  if (!location.hash.startsWith(SHARE_PREFIX)) return;
+  const hash = location.hash;
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const p = await decodeShare(hash, { knownTables: (n) => customTables.has(n) });
+    const before = captureState();
+    sharedPreset = p;
+    refreshPresetList();
+    curPreset = presetList.length - 1;
+    $('#presetSel').value = String(curPreset);
+    loadPreset(p);
+    hist.record(`Open link ${p.name}`, before);
+  } catch (err) {
+    app.readout('Link failed', err.message);
+  }
+}
+
+// ---------------------------------------------------------------- mutate / randomize
+function applyVariation(kind) {
+  const st = getSettings();
+  const groups = st.randomGroups.filter((g) => GROUPS[g]);
+  if (!groups.length) { app.readout('Randomize', 'pick at least one group'); return; }
+  hist.begin(kind);
+  const next = kind === 'Mutate' ? mutate(state.params, { amount: st.randomAmount, groups }) : randomize(state.params, { groups });
+  for (const id in next) if (next[id] !== state.params[id]) app.setParam(id, next[id]);
+  if (kind === 'Randomize' && groups.includes('osc')) {
+    const pick = () => TABLE_NAMES[Math.floor(Math.random() * TABLE_NAMES.length)];
+    setTable('a', pick());
+    if (Math.random() < 0.6) setTable('b', pick());
+  }
+  hist.relabel(kind);
+  hist.end();
+  app.readout(kind, groups.map((g) => GROUPS[g].label).join(', '));
+}
+
+function toggleDicePanel() {
+  const btn = $('#diceBtn');
+  let el = $('#dicePanel');
+  if (el) { closeDice(); return; }
+  const st = getSettings();
+  el = document.createElement('div');
+  el.id = 'dicePanel';
+  el.className = 'dice-panel';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', 'Mutate or randomize');
+  el.innerHTML = `
+    <div class="ph"><span class="title">VARIATIONS</span></div>
+    <label class="mini">Mutate amount <output id="diceAmtVal"></output>
+      <input type="range" id="diceAmt" min="0.02" max="1" step="0.01"></label>
+    <fieldset><legend class="mini">Change</legend>${Object.entries(GROUPS).map(([g, d]) =>
+      `<label class="mini chk"><input type="checkbox" data-group="${g}"> ${d.label}</label>`).join('')}</fieldset>
+    <div class="row gap"><button class="btn" data-dice="Mutate">Mutate</button><button class="btn" data-dice="Randomize">Randomize</button></div>
+    <p class="mini">Master, voice, tempo, arp/seq and macros are never changed. Undo with ⌘Z.</p>`;
+  document.body.appendChild(el);
+  const amt = el.querySelector('#diceAmt'), out = el.querySelector('#diceAmtVal');
+  amt.value = st.randomAmount;
+  out.textContent = `${Math.round(st.randomAmount * 100)}%`;
+  amt.addEventListener('input', () => { setSetting('randomAmount', +amt.value); out.textContent = `${Math.round(amt.value * 100)}%`; });
+  el.querySelectorAll('[data-group]').forEach((cb) => {
+    cb.checked = st.randomGroups.includes(cb.dataset.group);
+    cb.addEventListener('change', () => setSetting('randomGroups', [...el.querySelectorAll('[data-group]:checked')].map((x) => x.dataset.group)));
+  });
+  el.querySelectorAll('[data-dice]').forEach((b) => b.addEventListener('click', () => applyVariation(b.dataset.dice)));
+  const r = btn.getBoundingClientRect();
+  el.style.left = Math.max(8, Math.min(r.left, innerWidth - el.offsetWidth - 8)) + 'px';
+  el.style.top = r.bottom + 6 + 'px';
+  btn.setAttribute('aria-expanded', 'true');
+  el.querySelector('[data-dice]').focus();
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onDiceOutside, true);
+    document.addEventListener('keydown', onDiceKey, true);
+  }, 0);
+}
+function onDiceOutside(e) { if (!e.target.closest('#dicePanel, #diceBtn')) closeDice(); }
+function onDiceKey(e) { if (e.key === 'Escape') { e.stopPropagation(); closeDice(); $('#diceBtn').focus(); } }
+function closeDice() {
+  $('#dicePanel')?.remove();
+  $('#diceBtn').setAttribute('aria-expanded', 'false');
+  document.removeEventListener('pointerdown', onDiceOutside, true);
+  document.removeEventListener('keydown', onDiceKey, true);
+}
+
+// ---------------------------------------------------------------- microtuning
+/** Makes `t` ({ scl, kbm } Scala text, or null) the current tuning. Returns false if it does not parse. */
+function applyTuning(t) {
+  let freqs = null, info = '12-TET (standard)';
+  if (t && t.scl && t.scl.trim()) {
+    try {
+      const scl = parseScl(t.scl);
+      const kbm = t.kbm && t.kbm.trim() ? parseKbm(t.kbm) : null;
+      freqs = buildFreqTable(scl, kbm);
+      info = `${scl.description || 'Untitled scale'} · ${scl.cents.length} notes` + (kbm ? ' · custom mapping' : '');
+    } catch (err) {
+      app.readout('Tuning error', err.message);
+      return false;
+    }
+  }
+  state.tuning = freqs ? { scl: t.scl, kbm: t.kbm || '' } : null;
+  send({ type: 'tuning', freqs });
+  const el = $('#tuningInfo');
+  if (el) el.textContent = info;
+  return true;
+}
+function bindTuning() {
+  const load = (which) => async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (f.size > MAX_TUNING_TEXT) { app.readout('Tuning error', `file is over ${MAX_TUNING_TEXT / 1024} KB`); return; }
+    const text = await f.text();
+    const before = captureState();
+    const cur = state.tuning || { scl: '', kbm: '' };
+    if (which === 'kbm' && !cur.scl) { app.readout('Tuning', 'load a .scl scale first'); return; }
+    if (applyTuning({ ...cur, [which]: text })) {
+      hist.record(which === 'scl' ? 'Load scale' : 'Load key mapping', before);
+      app.readout('Tuning', $('#tuningInfo').textContent);
+    }
+  };
+  $('#sclFile').addEventListener('change', load('scl'));
+  $('#kbmFile').addEventListener('change', load('kbm'));
+  $('#sclBtn').onclick = () => { $('#sclFile').value = ''; $('#sclFile').click(); };
+  $('#kbmBtn').onclick = () => { $('#kbmFile').value = ''; $('#kbmFile').click(); };
+  $('#tetBtn').onclick = () => { hist.relabel('Reset tuning'); applyTuning(null); app.readout('Tuning', '12-TET (standard)'); };
+}
+
+// ---------------------------------------------------------------- undo / redo
+const hist = createHistory({ capture: captureState, apply: applyState, onChange: updateUndoButtons });
+function updateUndoButtons() {
+  const u = $('#undoBtn'), r = $('#redoBtn');
+  if (!u) return;
+  u.disabled = !hist.canUndo;
+  r.disabled = !hist.canRedo;
+  u.title = hist.canUndo ? `Undo: ${hist.undoLabel} (⌘Z)` : 'Nothing to undo';
+  r.title = hist.canRedo ? `Redo: ${hist.redoLabel} (⇧⌘Z)` : 'Nothing to redo';
+}
+function doUndo(redo) {
+  const label = redo ? hist.redo() : hist.undo();
+  app.readout(redo ? 'Redo' : 'Undo', label || 'nothing to ' + (redo ? 'redo' : 'undo'));
+}
+/**
+ * Every edit starts with a DOM event on the synth UI, so gestures are recorded generically:
+ * a snapshot is taken in the capture phase (before any handler runs) and compared once the
+ * gesture is over. Asynchronous edits (file loads) call hist.record() themselves.
+ */
+function bindHistory() {
+  const skip = (t) => !(t instanceof Element) || t.closest('footer, #undoBtn, #redoBtn');
+  const endSoon = () => queueMicrotask(() => hist.end());
+  document.addEventListener('pointerdown', (e) => { if (!skip(e.target)) hist.begin('Edit'); }, true);
+  window.addEventListener('pointerup', () => hist.end());
+  window.addEventListener('pointercancel', () => hist.end());
+  for (const type of ['click', 'dblclick', 'change']) {
+    document.addEventListener(type, (e) => { if (!skip(e.target)) { hist.begin('Edit'); endSoon(); } }, true);
+  }
+  document.addEventListener('dragstart', (e) => { if (!skip(e.target)) hist.begin('Edit'); }, true);
+  document.addEventListener('dragend', () => hist.end(), true);
+  document.addEventListener('wheel', (e) => {
+    if (skip(e.target)) return;
+    const id = e.target.closest('.knob')?.dataset.p;
+    hist.touch(id ? paramLabel(id) : 'Edit');
+  }, { capture: true, passive: true });
+  document.addEventListener('keydown', (e) => {
+    const id = e.target instanceof Element && e.target.closest('.knob')?.dataset.p;
+    if (id && /^(Arrow|Page|Home|End|Delete|Backspace)/.test(e.key)) hist.touch(paramLabel(id));
+  }, true);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && app.armedSrc) { app.disarm(); return; }
+    const mod = e.metaKey || e.ctrlKey;
+    if (!mod || e.altKey) return;
+    const t = e.target;
+    if (t instanceof HTMLElement && (t.isContentEditable || (t.tagName === 'INPUT' && t.type !== 'range' && t.type !== 'checkbox') || t.tagName === 'TEXTAREA')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z') { e.preventDefault(); doUndo(e.shiftKey); }
+    else if (k === 'y' && e.ctrlKey) { e.preventDefault(); doUndo(true); }
+  });
+  $('#undoBtn').onclick = () => doUndo(false);
+  $('#redoBtn').onclick = () => doUndo(true);
+  updateUndoButtons();
 }
 
 function currentPreset(name, tags) {
@@ -796,10 +1131,11 @@ function currentPreset(name, tags) {
     matrix: state.matrix.map((r) => ({ ...r })),
     tables: { ...state.tables },
     lfoPoints: state.lfoPoints.map((pts) => pts.map((q) => [...q])),
-    seq: state.seq.map((st) => ({ notes: [...st.notes], vel: st.vel })),
+    seq: state.seq.map((st) => ({ ...st, notes: [...st.notes] })),
     fxOrder: state.fxOrder.slice(),
   };
   if (Object.keys(custom).length) p.customTables = custom;
+  if (state.tuning) p.tuning = { ...state.tuning };
   if (state.sample !== builtinSample) p.sample = serializeSample(state.sample);
   return p;
 }
@@ -816,19 +1152,18 @@ function bindPresets() {
   sel.addEventListener('change', () => selectPreset(+sel.value));
   $('#pPrev').onclick = () => selectPreset(curPreset - 1);
   $('#pNext').onclick = () => selectPreset(curPreset + 1);
-  $('#pSave').onclick = () => {
+  $('#pSave').onclick = async () => {
     const curP = presetList[curPreset];
     const name = prompt('Preset name:', curP?.factory ? 'My Preset' : curP?.name);
     if (!name) return;
     const tags = (prompt('Tags (comma separated, e.g. Bass, Mono):', (curP?.tags || []).join(', ')) || '')
       .split(',').map((x) => x.trim()).filter(Boolean);
-    const user = loadUser().filter((p) => p.name !== name);
-    user.push(currentPreset(name, tags));
-    if (!saveUser(user)) return;
-    refreshPresetList(name);
-    app.readout('Saved', name);
+    if (await storeOp((st) => st.put(currentPreset(name, tags)), name)) app.readout('Saved', name);
   };
-  $('#pExport').onclick = () => {
+  $('#pShare').onclick = () => sharePreset();
+  $('#diceBtn').onclick = () => toggleDicePanel();
+  $('#recBtn').onclick = () => (recorder.on ? stopRecording() : startRecording());
+  const doExport = () => {
     const curP = presetList[curPreset];
     const p = currentPreset(curP?.name || 'Sonvalt Preset', curP?.tags);
     const blob = new Blob([JSON.stringify(p)], { type: 'application/json' });
@@ -838,39 +1173,44 @@ function bindPresets() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
-  $('#pImport').onclick = () => { $('#importFile').value = ''; $('#importFile').click(); };
+  const doImport = () => { $('#importFile').value = ''; $('#importFile').click(); };
+  $('#pFile').onclick = () => {
+    const r = $('#pFile').getBoundingClientRect();
+    popup(r.left, r.bottom + 4, [
+      { label: 'Export preset file (.json)…', fn: doExport },
+      { label: 'Import preset file…', fn: doImport },
+    ], $('#pFile'));
+  };
   $('#importFile').addEventListener('change', async (e) => {
     const f = e.target.files[0];
     if (!f) return;
+    const before = captureState();
     try {
-      const p = JSON.parse(await f.text());
-      if (!p.params) throw new Error('not a Sonvalt preset');
-      p.name = p.name || f.name;
-      delete p.factory;
-      const user = loadUser().filter((x) => x.name !== p.name);
-      user.push(p);
-      saveUser(user);
-      refreshPresetList(p.name);
+      const p = sanitizePreset(JSON.parse(await f.text()), {
+        knownTables: (n) => customTables.has(n),
+        fallbackName: f.name.replace(/\.sonvalt\.json$|\.json$/i, ''),
+      });
+      await storeOp((st) => st.put(p), p.name);
       loadPreset(p);
+      hist.record(`Import ${p.name}`, before);
     } catch (err) { app.readout('Import failed', err.message); }
   });
   $('#pBrowse').onclick = () => openBrowser({
     presets: () => presetList,
     current: () => curPreset,
     onLoad: (i) => selectPreset(i),
-    onDelete: (i) => {
+    onDelete: async (i) => {
       const p = presetList[i];
-      if (!p || p.factory || !confirm(`Delete preset "${p.name}"? This cannot be undone.`)) return;
-      saveUser(loadUser().filter((x) => x.name !== p.name));
-      refreshPresetList();
+      if (!p || p.factory || p.shared || !confirm(`Delete preset "${p.name}"? This cannot be undone.`)) return;
+      const keep = presetList[curPreset]?.name;
+      await storeOp((st) => st.remove(p.name), keep === p.name ? undefined : keep);
     },
-    onEditTags: (i) => {
+    onEditTags: async (i) => {
       const p = presetList[i];
-      if (!p || p.factory) return;
+      if (!p || p.factory || p.shared) return;
       const tags = (prompt('Tags (comma separated):', (p.tags || []).join(', ')) || '').split(',').map((x) => x.trim()).filter(Boolean);
-      const user = loadUser().map((x) => (x.name === p.name ? { ...x, tags } : x));
-      saveUser(user);
-      refreshPresetList(p.name);
+      const { factory, ...stored } = p;
+      await storeOp((st) => st.put({ ...stored, tags }), presetList[curPreset]?.name);
     },
   });
 }
@@ -1329,6 +1669,7 @@ const KEYMAP = { a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 
 
 function noteOn(note, vel = 0.8, ch = 0) {
   if (!node) return;
+  if (recorder.on) recorder.lastNote = note;
   send({ type: 'noteOn', note, vel, ch });
   keyEls[note]?.classList.add('down');
 }
@@ -1337,9 +1678,22 @@ function noteOff(note, ch = 0) {
   keyEls[note]?.classList.remove('down');
 }
 
-function buildKeyboard() {
+/** On-screen key range for the keyboard's width: 5 octaves on desktops, 3 on tablets, 2 on phones. */
+function keyboardRange(width) {
+  const octs = width >= 900 ? 5 : width >= 480 ? 3 : 2;
+  if (octs === 5) return [36, 96];
+  let lo = (baseOct + 1) * 12 - (octs === 3 ? 12 : 0);   // follows the octave buttons
+  lo = Math.max(0, Math.min(127 - octs * 12, lo));
+  return [lo, lo + octs * 12];
+}
+let kbRange = null;
+function renderKeys() {
   const kb = $('#keyboard');
-  const lo = 36, hi = 96;
+  const range = keyboardRange(kb.clientWidth || innerWidth);
+  if (kbRange && range[0] === kbRange[0] && range[1] === kbRange[1]) return;
+  kbRange = range;
+  const [lo, hi] = range;
+  for (const k in keyEls) delete keyEls[k];
   let whites = 0;
   for (let n = lo; n <= hi; n++) if (![1, 3, 6, 8, 10].includes(n % 12)) whites++;
   const ww = 100 / whites;
@@ -1355,6 +1709,12 @@ function buildKeyboard() {
   }
   kb.innerHTML = html;
   $$('.key', kb).forEach((el) => { keyEls[+el.dataset.n] = el; });
+}
+
+function buildKeyboard() {
+  const kb = $('#keyboard');
+  renderKeys();
+  new ResizeObserver(() => renderKeys()).observe(kb);
 
   const ptrNote = new Map();
   const velFrom = (e, el) => {
@@ -1385,7 +1745,7 @@ function buildKeyboard() {
   kb.addEventListener('pointercancel', end);
 
   const typing = () => ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement.type !== 'range';
-  const updOct = () => { $('#octLbl').textContent = 'C' + baseOct; };
+  const updOct = () => { $('#octLbl').textContent = 'C' + baseOct; renderKeys(); };
   window.addEventListener('keydown', (e) => {
     if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || typing()) return;
     const key = e.key.toLowerCase();
@@ -1413,9 +1773,61 @@ function buildKeyboard() {
   mw.addEventListener('input', () => send({ type: 'modwheel', value: +mw.value }));
 }
 
+// ---------------------------------------------------------------- MIDI clock / program change
+const clock = new ClockFollower();
+let transportRunning = false;
+function onRealtime(s0, ts) {
+  if (getSettings().clockSource !== 'midi') return;
+  if (s0 === 0xf8) {
+    const bpm = clock.tick(ts);
+    if (bpm !== null) app.setParam('g_bpm', bpm);
+  } else if (s0 === 0xfa || s0 === 0xfb) {     // start / continue
+    transportRunning = true;
+    send({ type: 'transport', running: true, restart: s0 === 0xfa });
+    updateClockInfo();
+  } else if (s0 === 0xfc) {                    // stop
+    transportRunning = false;
+    send({ type: 'transport', running: false });
+    updateClockInfo();
+  }
+}
+function updateClockInfo() {
+  const el = $('#clockInfo');
+  if (!el) return;
+  if (getSettings().clockSource !== 'midi') { el.textContent = ''; return; }
+  const stale = clock.isStale(performance.now());
+  el.textContent = stale ? 'Waiting for MIDI clock… (keeping last tempo)'
+    : `${clock.bpm ? clock.bpm.toFixed(1) : '…'} BPM · ${transportRunning ? '▶ playing' : '■ stopped'}`;
+  el.classList.toggle('warn', stale);
+}
+function bindClockSettings() {
+  const st = getSettings();
+  const sel = $('#clockSrc'), pc = $('#pcToggle');
+  sel.value = st.clockSource;
+  pc.checked = st.programChange;
+  const apply = () => {
+    const midi = getSettings().clockSource === 'midi';
+    clock.reset();
+    transportRunning = false;
+    send({ type: 'transport', sync: midi, running: false });
+    knobs.g_bpm?.forEach((kn) => kn.el.classList.toggle('ext', midi));
+    updateClockInfo();
+  };
+  sel.addEventListener('change', (e) => { e.stopPropagation(); setSetting('clockSource', sel.value); apply(); });
+  pc.addEventListener('change', (e) => { e.stopPropagation(); setSetting('programChange', pc.checked); });
+  setInterval(updateClockInfo, 500);
+  app.syncTransport = apply;
+}
+
 function onMidi(ev) {
   const [s0, d1, d2] = ev.data;
+  if (s0 >= 0xf8) { onRealtime(s0, ev.timeStamp || performance.now()); return; }
+  if (s0 >= 0xf0) return;   // sysex and system common
   const cmd = s0 & 0xf0, ch = s0 & 0x0f;
+  if (cmd === 0xc0) {
+    if (getSettings().programChange && d1 < presetList.length) selectPreset(d1);
+    return;
+  }
   const mpe = !!state.params.g_mpe;
   const member = mpe && ch !== 0; // MPE lower zone: ch 1 master, 2–16 members
   const noteCh = mpe ? ch : 0;
@@ -1445,9 +1857,14 @@ async function initMidi() {
   try {
     const access = await navigator.requestMIDIAccess();
     const attach = () => {
-      const names = [];
-      access.inputs.forEach((inp) => { names.push(inp.name); inp.onmidimessage = onMidi; });
-      st.innerHTML = names.length ? names.map((n) => `<div>🎹 ${n}</div>`).join('') : 'No MIDI inputs found';
+      const rows = [];
+      access.inputs.forEach((inp) => {
+        const row = document.createElement('div');
+        row.textContent = `🎹 ${inp.name}`;
+        rows.push(row);
+        inp.onmidimessage = onMidi;
+      });
+      if (rows.length) st.replaceChildren(...rows); else st.textContent = 'No MIDI inputs found';
     };
     attach();
     access.onstatechange = attach;
@@ -1482,6 +1899,7 @@ async function startAudio() {
   limiter.attack.value = 0.002;
   limiter.release.value = 0.12;
   fx.output.connect(limiter).connect(analyser);
+  await setupRecorder(limiter);
   analyser.connect(ctx.destination);
   fx.setOrder(state.fxOrder);
 
@@ -1496,10 +1914,106 @@ async function startAudio() {
   for (const id in state.params) if (isFx(id)) fx.set(id, state.params[id]);
   if (ctx.state !== 'running') await ctx.resume();
   initMidi();
+  app.syncTransport?.();
+  applyTuning(state.tuning);
   try {
     const bytes = await (await fetch('js/sonvalt-dsp.wasm')).arrayBuffer();
     send({ type: 'wasm', bytes }, [bytes]);
   } catch (err) { $('#engineInfo').textContent = 'WebAssembly kernel not found — using JavaScript'; }
+}
+
+// ---------------------------------------------------------------- recording
+const REC_MAX_S = 300;
+const recorder = { node: null, on: false, chunks: [], frames: 0, lastNote: null, timer: 0, started: 0 };
+
+async function setupRecorder(source) {
+  try {
+    await ctx.audioWorklet.addModule('js/recorder-processor.js');
+    const n = new AudioWorkletNode(ctx, 'sonvalt-recorder', {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 2, channelCountMode: 'explicit',
+    });
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    source.connect(n);
+    n.connect(mute).connect(ctx.destination);
+    n.port.onmessage = (e) => {
+      const { L, R, last } = e.data;
+      if (L.length) { recorder.chunks.push([L, R]); recorder.frames += L.length; }
+      if (recorder.frames >= REC_MAX_S * ctx.sampleRate && recorder.on) stopRecording();
+      if (last) finishRecording();
+    };
+    recorder.node = n;
+  } catch (err) {
+    console.warn('recorder unavailable', err);
+    $('#recBtn').disabled = true;
+    $('#recBtn').title = 'Recording is not supported in this browser';
+  }
+}
+
+function startRecording() {
+  if (!recorder.node) { app.readout('REC', 'press Power on first'); return; }
+  Object.assign(recorder, { on: true, chunks: [], frames: 0, lastNote: null, started: performance.now() });
+  recorder.node.port.postMessage('start');
+  const b = $('#recBtn');
+  b.classList.add('on');
+  b.setAttribute('aria-pressed', 'true');
+  const tick = () => {
+    const t = (performance.now() - recorder.started) / 1000;
+    b.textContent = `■ ${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  };
+  tick();
+  recorder.timer = setInterval(tick, 250);
+  app.readout('Recording', `up to ${REC_MAX_S / 60} min`);
+}
+
+function stopRecording() {
+  recorder.on = false;
+  clearInterval(recorder.timer);
+  recorder.node.port.postMessage('stop');   // the final chunk arrives with last: true
+  const b = $('#recBtn');
+  b.classList.remove('on');
+  b.setAttribute('aria-pressed', 'false');
+  b.textContent = '● REC';
+}
+
+function finishRecording() {
+  const sr = ctx.sampleRate;
+  const raw = joinChunks(recorder.chunks);
+  recorder.chunks = [];
+  const trimmed = trimSilence(raw, { sampleRate: sr, thresholdDb: -70 });
+  if (!trimmed[0].length) { app.readout('Recording', 'nothing was recorded (silence)'); return; }
+  const secs = (raw[0].length / sr).toFixed(1);
+  app.readout('Recorded', `${secs} s · peak ${peakDb(raw).toFixed(1)} dBFS`);
+  const name = presetList[curPreset]?.name || 'sonvalt';
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+  const file = `sonvalt-${name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-')}-${stamp}.wav`;
+  const download = (channels, bitDepth) => {
+    const blob = new Blob([encodeWav({ channels, sampleRate: sr, bitDepth })], { type: 'audio/wav' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = file;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  const r = $('#recBtn').getBoundingClientRect();
+  popup(r.left, r.bottom + 4, [
+    { label: `Download WAV · 24-bit (${secs} s)`, fn: () => download(raw, 24) },
+    { label: 'Download WAV · silence trimmed', fn: () => download(trimmed, 24) },
+    { label: 'Download WAV · 16-bit, trimmed', fn: () => download(trimmed, 16) },
+    { label: 'Send to Osc C (sample)', fn: () => sendRecordingToOscC(trimmed, sr) },
+    { label: 'Discard', fn: () => app.readout('Recording', 'discarded') },
+  ]);
+}
+
+function sendRecordingToOscC(channels, sr) {
+  const before = captureState();
+  let data = toMono(channels);
+  if (data.length > sr * 20) data = data.slice(0, sr * 20);
+  setSample({ data, rate: sr, name: 'Recording', root: recorder.lastNote ?? 60 });
+  if ((state.params.c_mode | 0) === 0) app.setParam('c_mode', 1);
+  app.setParam('c_on', 1);
+  hist.record('Resample to Osc C', before);
+  app.readout('Osc C', `recording loaded (${(data.length / sr).toFixed(1)} s, root ${recorder.lastNote ?? 60})`);
 }
 
 // ---------------------------------------------------------------- boot
@@ -1507,6 +2021,7 @@ buildLayout();
 bindControls();
 fillTableSelects();
 bindPresets();
+initUserPresets().catch((err) => app.readout('Presets', `could not open storage: ${err.message}`));
 buildKeyboard();
 bindLfoEditor();
 selectEnv(1);
@@ -1515,6 +2030,12 @@ selectFlt(1);
 curPreset = 1;
 loadPreset(FACTORY[1]);
 $('#presetSel').value = '1';
+bindHistory();
+bindClockSettings();
+bindTuning();
+hist.clear();
+openSharedFromHash();
+window.addEventListener('hashchange', openSharedFromHash);
 updateLfoSyncVis();
 updateArpVis();
 updateOscCMode();

@@ -1,10 +1,10 @@
 // Sonvalt service worker: network-first with cache fallback, so updates arrive immediately
 // when online and the app keeps working offline.
-const CACHE = 'sonvalt-v3';
+const CACHE = 'sonvalt-v4';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
   'js/main.js', 'js/synth-processor.js', 'js/wavetables.js', 'js/params.js', 'js/fx.js',
-  'js/ui.js', 'js/presets.js', 'js/wtedit.js', 'js/seq.js', 'js/browser.js', 'js/sonvalt-dsp.wasm',
+  'js/ui.js', 'js/presets.js', 'js/wtedit.js', 'js/seq.js', 'js/browser.js', 'js/preset-schema.js', 'js/storage.js', 'js/history.js', 'js/share.js', 'js/wav.js', 'js/recorder-processor.js', 'js/midiclock.js', 'js/settings.js', 'js/random.js', 'js/tuning.js', 'js/sonvalt-dsp.wasm',
   'icons/icon-192.png', 'icons/icon-512.png',
 ];
 

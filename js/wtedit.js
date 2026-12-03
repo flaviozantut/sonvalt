@@ -1,6 +1,6 @@
 // Wavetable editor: draw frames, edit harmonics, write formulas, morph between frames.
 import { TSIZE, fft } from './wavetables.js';
-import { setupCanvas } from './ui.js';
+import { setupCanvas, trapDialog } from './ui.js';
 
 const HARM = 64;
 const EXAMPLES = [
@@ -296,11 +296,16 @@ export function openEditor({ title, data, frames, onApply }) {
     if (a && actions[a]) actions[a]();
   });
   $('.wted-ex').addEventListener('change', (e) => { if (e.target.value) $('.wted-formula').value = e.target.value; });
+  const dialog = trapDialog(el, 'Wavetable editor');
   const onKey = (e) => {
     if (e.key === 'Escape') close();
+    dialog.onKey(e);
+    // Cmd/Ctrl+Z undoes inside the editor (the global undo would change the synth behind it).
+    const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== 'range';
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey && !typing) { e.preventDefault(); actions.undo(); }
     e.stopPropagation();
   };
   window.addEventListener('keydown', onKey, true);
-  function close() { window.removeEventListener('keydown', onKey, true); el.remove(); }
+  function close() { window.removeEventListener('keydown', onKey, true); el.remove(); dialog(); }
   requestAnimationFrame(render);
 }

@@ -1,5 +1,5 @@
 // UI widgets: knobs, popup menu, small helpers.
-import { toNorm, fromNorm } from './params.js';
+import { toNorm, fromNorm, paramLabel } from './params.js';
 
 const A0 = -135, A1 = 135;
 const R = 19, CX = 25, CY = 25;
@@ -25,8 +25,15 @@ export class Knob {
     this.live = null;
     el.classList.add('knob');
     if (def.mod) el.classList.add('mod-target');
+    // Screen readers and keyboards see a slider: arrows step, Page Up/Down jump, Home/End go to
+    // the ends, Delete resets, Enter (or the context-menu key) opens the knob menu.
+    el.tabIndex = 0;
+    el.setAttribute('role', 'slider');
+    el.setAttribute('aria-label', paramLabel(def.id));
+    el.setAttribute('aria-valuemin', String(def.min));
+    el.setAttribute('aria-valuemax', String(def.max));
     el.innerHTML = `
-      <svg viewBox="0 0 50 50">
+      <svg viewBox="0 0 50 50" aria-hidden="true">
         <path class="trk" d="${arc(A0, A1)}"/>
         <g class="mods"></g>
         <path class="val"/>
@@ -34,7 +41,7 @@ export class Knob {
         <line class="ptr" x1="25" y1="25" x2="25" y2="14"/>
         <circle class="live" r="2.2" cx="25" cy="25" style="display:none"/>
       </svg>
-      <span class="lbl">${el.dataset.label || def.label}</span>`;
+      <span class="lbl" aria-hidden="true">${el.dataset.label || def.label}</span>`;
     this.svgVal = el.querySelector('.val');
     this.svgPtr = el.querySelector('.ptr');
     this.svgMods = el.querySelector('.mods');
@@ -49,6 +56,7 @@ export class Knob {
     const el = this.el;
     let startY = 0, startN = 0, modRow = null, startAmt = 0;
     const move = (e) => {
+      if (pressTimer && Math.abs(e.clientY - startY) > 6) cancelPress();
       const sens = e.shiftKey ? 900 : 180;
       const dn = (startY - e.clientY) / sens;
       if (modRow) {
@@ -61,15 +69,28 @@ export class Knob {
       this.showReadout();
     };
     const up = (e) => {
+      cancelPress();
       el.classList.remove('active');
-      el.releasePointerCapture(e.pointerId);
+      if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
     };
+    let pressTimer = 0;
+    const cancelPress = () => { clearTimeout(pressTimer); pressTimer = 0; };
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      el.focus({ preventScroll: true });
+      if (this.app.armedSrc) {   // a modulation source was picked by tap/keyboard: assign it here
+        if (this.def.mod) { this.app.addMod(this.app.armedSrc, this.def.mod); this.app.disarm(); }
+        return;
+      }
+      // Touch long-press opens the menu (iOS has no contextmenu event); moving cancels it.
+      if (e.pointerType !== 'mouse') {
+        const x = e.clientX, y = e.clientY;
+        pressTimer = setTimeout(() => { pressTimer = 0; up(e); this.openMenu(x, y); }, 500);
+      }
       startY = e.clientY;
       startN = this.norm;
       modRow = null;
@@ -92,20 +113,8 @@ export class Knob {
       this.showReadout();
     }, { passive: false });
     el.addEventListener('pointerenter', () => this.showReadout());
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      const items = [{ label: 'Reset to default', fn: () => this.app.setParam(this.def.id, this.def.def, true) }];
-      const cc = this.app.ccFor(this.def.id);
-      items.push({ label: cc != null ? `MIDI Learn (now CC ${cc})` : 'MIDI Learn', fn: () => this.app.midiLearn(this.def.id) });
-      if (cc != null) items.push({ label: `Clear MIDI CC ${cc}`, fn: () => this.app.clearCC(this.def.id) });
-      if (this.def.mod) {
-        for (const r of this.app.modsFor(this.def.mod)) {
-          items.push({ label: `Remove ${this.app.srcLabel(r.src)} (${Math.round(r.amt * 100)}%)`, fn: () => this.app.removeMod(r) });
-          items.push({ label: `Invert ${this.app.srcLabel(r.src)}`, fn: () => { r.amt = -r.amt; this.app.matrixChanged(); } });
-        }
-      }
-      popup(e.clientX, e.clientY, items);
-    });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); this.openMenu(e.clientX, e.clientY); });
+    el.addEventListener('keydown', (e) => this.onKey(e));
     if (this.def.mod) {
       el.addEventListener('dragover', (e) => {
         if (!this.app.dragSrc) return;
@@ -121,9 +130,57 @@ export class Knob {
     }
   }
 
-  showReadout() { this.app.readout(this.def.label, this.def.fmt(this.value)); }
+  onKey(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const d = this.def;
+    const fine = e.shiftKey ? 0.2 : 1;
+    const step = (d.step ? d.step / (d.max - d.min) : 0.01) * fine;
+    let n = null, v = null;
+    switch (e.key) {
+      case 'ArrowUp': case 'ArrowRight': n = this.norm + step; break;
+      case 'ArrowDown': case 'ArrowLeft': n = this.norm - step; break;
+      case 'PageUp': n = this.norm + 0.1; break;
+      case 'PageDown': n = this.norm - 0.1; break;
+      case 'Home': v = d.min; break;
+      case 'End': v = d.max; break;
+      case 'Delete': case 'Backspace': v = d.def; break;
+      case 'Enter': case ' ':
+        if (this.app.armedSrc && d.mod) { this.app.addMod(this.app.armedSrc, d.mod); this.app.disarm(); break; }
+        if (e.key === 'Enter') { const r = this.el.getBoundingClientRect(); this.openMenu(r.left, r.bottom); break; }
+        return;
+      case 'ContextMenu': { const r = this.el.getBoundingClientRect(); this.openMenu(r.left, r.bottom); break; }
+      case 'F10': if (e.shiftKey) { const r = this.el.getBoundingClientRect(); this.openMenu(r.left, r.bottom); break; } return;
+      default: return;   // letters keep playing notes
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (n !== null) v = fromNorm(d, Math.max(0, Math.min(1, n)));
+    if (v !== null) { this.app.setParam(d.id, v, true); this.showReadout(); }
+  }
+
+  openMenu(x, y) {
+    const items = [{ label: 'Reset to default', fn: () => this.app.setParam(this.def.id, this.def.def, true) }];
+    const cc = this.app.ccFor(this.def.id);
+    items.push({ label: cc != null ? `MIDI Learn (now CC ${cc})` : 'MIDI Learn', fn: () => this.app.midiLearn(this.def.id) });
+    if (cc != null) items.push({ label: `Clear MIDI CC ${cc}`, fn: () => this.app.clearCC(this.def.id) });
+    if (this.def.mod) {
+      for (const r of this.app.modsFor(this.def.mod)) {
+        items.push({ label: `Remove ${this.app.srcLabel(r.src)} (${Math.round(r.amt * 100)}%)`, fn: () => this.app.removeMod(r) });
+        items.push({ label: `Invert ${this.app.srcLabel(r.src)}`, fn: () => { r.amt = -r.amt; this.app.matrixChanged(); } });
+      }
+    }
+    popup(x, y, items, this.el);
+  }
+
+  showReadout() { this.app.readout(this.def.label, this.def.fmt(this.value), true); }
 
   set(v) { this.value = v; this.render(); }
+
+  updateAria() {
+    const el = this.el;
+    el.setAttribute('aria-valuenow', String(+this.value.toFixed(4)));
+    el.setAttribute('aria-valuetext', this.def.fmt(this.value));
+  }
 
   render() {
     const n = this.norm;
@@ -133,6 +190,7 @@ export class Knob {
     const [x, y] = pt(d, 11);
     this.svgPtr.setAttribute('x2', x.toFixed(2));
     this.svgPtr.setAttribute('y2', y.toFixed(2));
+    this.updateAria();
     this.renderMods();
   }
 
@@ -164,27 +222,85 @@ export class Knob {
   }
 }
 
-let popEl = null;
-export function popup(x, y, items) {
+let popEl = null, popOpener = null;
+/** Context menu. Keyboard: arrows move, Enter activates, Esc closes and returns focus to `opener`. */
+export function popup(x, y, items, opener = document.activeElement) {
   closePopup();
+  popOpener = opener instanceof HTMLElement ? opener : null;
   popEl = document.createElement('div');
   popEl.className = 'popup';
+  popEl.setAttribute('role', 'menu');
   for (const it of items) {
     const b = document.createElement('button');
     b.textContent = it.label;
-    b.onclick = () => { closePopup(); it.fn(); };
+    b.setAttribute('role', 'menuitem');
+    b.onclick = () => { closePopup(true); it.fn(); };
     popEl.appendChild(b);
   }
+  popEl.addEventListener('keydown', (e) => {
+    const btns = [...popEl.querySelectorAll('button')];
+    const i = btns.indexOf(document.activeElement);
+    if (e.key === 'Escape') closePopup(true);
+    else if (e.key === 'ArrowDown') btns[(i + 1) % btns.length].focus();
+    else if (e.key === 'ArrowUp') btns[(i - 1 + btns.length) % btns.length].focus();
+    else if (e.key === 'Home') btns[0].focus();
+    else if (e.key === 'End') btns[btns.length - 1].focus();
+    else if (e.key === 'Tab') closePopup(true);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
   document.body.appendChild(popEl);
   const r = popEl.getBoundingClientRect();
-  popEl.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
-  popEl.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+  popEl.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + 'px';
+  popEl.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + 'px';
+  popEl.querySelector('button')?.focus({ preventScroll: true });
   setTimeout(() => document.addEventListener('pointerdown', onDocDown), 0);
 }
 function onDocDown(e) { if (popEl && !popEl.contains(e.target)) closePopup(); }
-export function closePopup() {
+export function closePopup(restoreFocus = false) {
   if (popEl) { popEl.remove(); popEl = null; }
   document.removeEventListener('pointerdown', onDocDown);
+  if (restoreFocus && popOpener?.isConnected) popOpener.focus({ preventScroll: true });
+  popOpener = null;
+}
+
+/**
+ * Accessible modal behaviour for an overlay element: dialog role, initial focus, Tab kept
+ * inside (via release.onKey), focus returned to the opener on close. Returns release() for close().
+ */
+export function trapDialog(el, label, initial) {
+  const opener = document.activeElement;
+  const box = el.firstElementChild || el;
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
+  box.setAttribute('aria-label', label);
+  const focusables = () => [...el.querySelectorAll('button, input, select, textarea, canvas[tabindex], [tabindex="0"]')]
+    .filter((x) => !x.disabled && x.offsetParent !== null);
+  const onKey = (e) => {
+    if (e.key !== 'Tab') return;
+    const f = focusables();
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  };
+  (initial || focusables()[0])?.focus({ preventScroll: true });
+  const release = () => { if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true }); };
+  release.onKey = onKey;   // the modal's own capture-phase key handler must call this
+  return release;
+}
+
+export const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** Replace a <select>'s options with plain-text labels (no HTML parsing). groups: [{label?, options: [{value, text}]}] */
+export function fillSelect(sel, groups) {
+  sel.replaceChildren();
+  for (const g of groups) {
+    const parent = g.label != null ? document.createElement('optgroup') : sel;
+    if (g.label != null) { parent.label = g.label; sel.appendChild(parent); }
+    for (const o of g.options) parent.appendChild(new Option(o.text, o.value));
+  }
 }
 
 export function setupCanvas(cv) {
