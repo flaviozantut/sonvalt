@@ -38,7 +38,7 @@ A polyphonic wavetable synthesizer that runs entirely in the browser. No plugins
 - **● REC** records the output to a 24- or 16-bit WAV file, or sends the recording to Osc C as a sample (resampling).
 - Works on tablets and phones (touch: long-press a knob for its menu; tap a ⠿ source, then a knob, to add modulation).
 - Keyboard and screen-reader friendly: knobs are sliders (arrows, Page Up/Down, Home/End, Delete resets, Enter opens the menu).
-- Installable as a PWA and works offline once loaded.
+- Installable as a PWA and works offline once loaded. Chrome and Edge show an **Install app** button on the GLOBAL page; in Safari, use File → Add to Dock.
 
 ## Running
 
@@ -64,7 +64,7 @@ sh dsp/build.sh
 
 ## Tests
 
-The tests use Node's built-in runner (Node 22 or newer) and need no dependencies. They cover the preset schema and sanitizer, storage, undo history, share links, WAV encoding, MIDI clock, randomization, Scala tuning, wavetable serialization, the service-worker file list, and the audio engine itself (rendered offline, including JavaScript vs WebAssembly parity and sequencer timing).
+The tests use Node's built-in runner (Node 22 or newer) and need no dependencies. They cover the preset schema and sanitizer, storage, undo history, share links, WAV encoding, MIDI clock, randomization, Scala tuning, wavetable serialization, the service-worker file list, PWA install hints, and the audio engine itself (rendered offline, including JavaScript vs WebAssembly parity and sequencer timing).
 
 ```bash
 npm test
@@ -97,6 +97,7 @@ js/midiclock.js         MIDI clock tempo follower
 js/settings.js          Per-device settings
 js/random.js            Mutate / Randomize
 js/tuning.js            Scala .scl/.kbm parsing and frequency tables
+js/pwa.js               PWA install button and hints
 test/                   Node tests (npm test)
 dsp/                    WebAssembly kernel source (Zig)
 sw.js, manifest.webmanifest, icons/   PWA files
