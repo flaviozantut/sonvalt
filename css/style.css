@@ -165,7 +165,8 @@ footer { display: flex; gap: 10px; height: 104px; padding: 8px 12px 10px; backgr
 .wheels { display: flex; gap: 8px; align-items: stretch; }
 .wheel { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 22px; }
 .wheel small { color: var(--dim); font-size: 9px; }
-.wheel input { writing-mode: vertical-lr; direction: rtl; width: 18px; flex: 1; accent-color: var(--accent); cursor: pointer; }
+/* min-height: 0 lets the slider shrink to the footer; otherwise it keeps the range input's default ~129px length and overflows off-screen */
+.wheel input { writing-mode: vertical-lr; direction: rtl; width: 18px; flex: 1; min-height: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .oct { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-family: ui-monospace, Menlo, monospace; color: var(--accent2); }
 #keyboard { position: relative; flex: 1; touch-action: none; }
 .key { position: absolute; top: 0; cursor: pointer; }
