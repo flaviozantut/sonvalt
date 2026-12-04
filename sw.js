@@ -1,6 +1,6 @@
 // Sonvalt service worker: network-first with cache fallback, so updates arrive immediately
 // when online and the app keeps working offline.
-const CACHE = 'sonvalt-v7';
+const CACHE = 'sonvalt-v8';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
   'js/main.js', 'js/synth-processor.js', 'js/wavetables.js', 'js/params.js', 'js/fx.js',

@@ -272,6 +272,7 @@ function buildLayout() {
         <div class="panel"><div class="ph"><span class="title">MPE</span>${t('g_mpe', 'Enable', 'chip')}</div><div class="krow">${k('g_mpebend')}</div>
           <p class="mini">Channel 1 = master, 2–16 = per-note bend, pressure and slide (CC74).</p></div>
         <div class="panel"><div class="ph"><span class="title">MIDI</span></div><div id="midiStatus" class="midi">Not connected</div>
+          <button class="btn" id="midiConnect" hidden>Connect MIDI</button>
           <label class="mini chk"><input type="checkbox" id="pcToggle"> Program Change selects presets</label>
           <div class="ph" style="margin-top:8px"><span class="title">CC MAP</span></div><div id="ccMap" class="midi"></div></div>
         <div class="panel"><div class="ph"><span class="title">APP</span></div>
@@ -1858,11 +1859,26 @@ function onMidi(ev) {
   }
 }
 
+// MIDI access is only requested from the "Connect MIDI" button, so the first run never opens a
+// permission prompt. If the browser already granted it on an earlier visit, connect silently.
 async function initMidi() {
   const st = $('#midiStatus');
+  const btn = $('#midiConnect');
   if (!navigator.requestMIDIAccess) { st.textContent = 'Web MIDI not supported in this browser'; return; }
+  btn.hidden = false;
+  btn.onclick = connectMidi;
+  try {
+    if ((await navigator.permissions?.query({ name: 'midi' }))?.state === 'granted') connectMidi();
+  } catch { /* permission name not queryable: wait for the button */ }
+}
+
+async function connectMidi() {
+  const st = $('#midiStatus');
+  const btn = $('#midiConnect');
+  btn.disabled = true;
   try {
     const access = await navigator.requestMIDIAccess();
+    btn.hidden = true;
     const attach = () => {
       const rows = [];
       access.inputs.forEach((inp) => {
@@ -1877,6 +1893,7 @@ async function initMidi() {
     access.onstatechange = attach;
   } catch {
     st.textContent = 'MIDI access denied';
+    btn.disabled = false;
   }
 }
 
