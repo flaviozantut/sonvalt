@@ -13,6 +13,7 @@ import { encodeWav, trimSilence, toMono, joinChunks, peakDb } from './wav.js';
 import { openEditor } from './wtedit.js';
 import { SeqEditor, emptySeq } from './seq.js';
 import { openBrowser } from './browser.js';
+import { previewPhrase, playPhrase } from './preview.js';
 import { sanitizePreset, MAX_TUNING_TEXT } from './preset-schema.js';
 import { parseScl, parseKbm, buildFreqTable } from './tuning.js';
 import { openPresetStore, storageInfo } from './storage.js';
@@ -1200,6 +1201,11 @@ function bindPresets() {
     presets: () => presetList,
     current: () => curPreset,
     onLoad: (i) => selectPreset(i),
+    onPreview: (i, onEnd) => {
+      if (i !== curPreset) selectPreset(i);
+      if (ctx?.state === 'suspended') ctx.resume();
+      return playPhrase(previewPhrase(presetList[i]?.tags), { noteOn: (n, v) => noteOn(n, v), noteOff: (n) => noteOff(n), onEnd });
+    },
     onDelete: async (i) => {
       const p = presetList[i];
       if (!p || p.factory || p.shared || !confirm(`Delete preset "${p.name}"? This cannot be undone.`)) return;

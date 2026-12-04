@@ -275,6 +275,8 @@ nav.tabs button.lit { color: var(--lfo); }
 .br-item { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid #172028; cursor: pointer; }
 .br-item:hover { background: #18212a; }
 .br-item.cur { background: #1b2a36; box-shadow: inset 3px 0 var(--accent); }
+.br-play { width: 26px; padding-left: 0; padding-right: 0; text-align: center; flex: none; }
+.br-item.playing .br-play { background: var(--accent); border-color: var(--accent); color: #071018; }
 .br-name { font-weight: 600; min-width: 170px; }
 .br-tagl { flex: 1; display: flex; gap: 4px; flex-wrap: wrap; }
 .br-tagl em { font-style: normal; font-size: 10px; color: var(--mod); background: #2a2614; border-radius: 8px; padding: 1px 7px; }
