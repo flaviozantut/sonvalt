@@ -6,6 +6,10 @@ A polyphonic wavetable synthesizer that runs entirely in the browser. No plugins
 
 ![Sonvalt playing the "Spectral Drift" preset](docs/screenshot.png)
 
+On a phone, the panels stack and the keyboard fits the screen width:
+
+<img src="docs/mobile.png" alt="Sonvalt on a phone, showing the Supersaw Lead preset" width="300">
+
 ## Features
 
 **Oscillators**
@@ -30,7 +34,7 @@ A polyphonic wavetable synthesizer that runs entirely in the browser. No plugins
 - Reorderable rack (drag the panel titles): Distortion, Filter, Chorus, Phaser, Dimension, Delay (synced, ping-pong), Reverb, EQ, Multiband and Compressor, plus a safety limiter on the output.
 
 **Presets and app**
-- 26 tagged factory presets and a browser with search and tag filters.
+- 295 tagged factory presets and a browser with search, tag filters and a ▶ button to preview each preset.
 - User presets are saved in the browser (IndexedDB). Edited wavetables and samples are embedded in the preset, and presets can be exported and imported as `.sonvalt.json`.
 - **Share** copies a link with the sound encoded in the URL fragment (nothing is uploaded). Custom wavetables and samples are left out of links; use Export for those.
 - Undo/redo for every edit (`⌘Z` / `⇧⌘Z`, or `Ctrl+Z` / `Ctrl+Y`).
