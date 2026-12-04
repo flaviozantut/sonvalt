@@ -2,7 +2,7 @@
 
 A polyphonic wavetable synthesizer that runs entirely in the browser. No plugins and no build step: plain ES modules, the Web Audio API (AudioWorklet), and a small WebAssembly SIMD kernel for the oscillators.
 
-**▶ Play it now: [flaviozantut.github.io/sonvalt](https://flaviozantut.github.io/sonvalt/)**. Click **Power on**, then play with your computer keyboard or a MIDI controller.
+**▶ Play it now: [flaviozantut.github.io/sonvalt](https://flaviozantut.github.io/sonvalt/)**. Click **Power on**, then play with your computer keyboard. To use a MIDI controller, click **Connect MIDI** in the GLOBAL tab.
 
 ![Sonvalt playing the "Spectral Drift" preset](docs/screenshot.png)
 
