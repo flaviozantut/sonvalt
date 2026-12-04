@@ -21,6 +21,7 @@ import { ClockFollower } from './midiclock.js';
 import { getSettings, setSetting } from './settings.js';
 import { mutate, randomize, GROUPS } from './random.js';
 import { compactPreset, encodeShare, decodeShare, SHARE_PREFIX } from './share.js';
+import { installPlatform, installUi } from './pwa.js';
 
 // One-time migration of data saved under the project's previous name.
 for (const k of ['userPresets', 'midiMap']) {
@@ -273,7 +274,7 @@ function buildLayout() {
           <label class="mini chk"><input type="checkbox" id="pcToggle"> Program Change selects presets</label>
           <div class="ph" style="margin-top:8px"><span class="title">CC MAP</span></div><div id="ccMap" class="midi"></div></div>
         <div class="panel"><div class="ph"><span class="title">APP</span></div>
-          <button class="btn" id="installBtn" disabled>Install app</button><p class="mini" id="pwaInfo">Works offline once loaded.</p><p class="mini" id="storageInfo"></p></div>
+          <button class="btn" id="installBtn" hidden>Install app</button><p class="mini" id="pwaInfo">Works offline once loaded.</p><p class="mini" id="storageInfo"></p></div>
         <div class="panel help">
           <div class="ph"><span class="title">HOW TO PLAY</span></div>
           <ul>
@@ -2058,27 +2059,36 @@ $('#startBtn').addEventListener('click', async () => {
 window.sonvalt = { state, app, noteOn, noteOff, midi: onMidi, get ctx() { return ctx; }, get node() { return node; }, get fx() { return fx; } };
 
 // ---- PWA: service worker + install prompt ----
-let installEvt = null;
+// The Install button appears only once the browser fires beforeinstallprompt; browsers that never
+// do (Safari, Firefox, Arc, Dia) get a hint pointing at their own install option instead.
+const pwa = { offline: 'Works offline once loaded.', prompt: null, installed: false, platform: installPlatform(navigator) };
+function showPwaInfo() {
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const { button, hint } = installUi({ standalone, installed: pwa.installed, canPrompt: !!pwa.prompt, platform: pwa.platform });
+  $('#installBtn').hidden = !button;
+  $('#pwaInfo').textContent = `${pwa.offline} ${hint}`;
+}
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
-  installEvt = e;
-  $('#installBtn').disabled = false;
+  pwa.prompt = e;
+  showPwaInfo();
 });
 $('#installBtn').addEventListener('click', async () => {
-  if (!installEvt) return;
-  installEvt.prompt();
-  const { outcome } = await installEvt.userChoice;
-  installEvt = null;
-  $('#installBtn').disabled = true;
-  if (outcome === 'accepted') $('#pwaInfo').textContent = 'Installed.';
+  const evt = pwa.prompt;
+  if (!evt) return;
+  pwa.prompt = null; // each event can show the prompt only once
+  evt.prompt();
+  const { outcome } = await evt.userChoice;
+  if (outcome === 'accepted') pwa.installed = true;
+  showPwaInfo();
 });
-window.addEventListener('appinstalled', () => { $('#pwaInfo').textContent = 'Installed — runs as a standalone app.'; });
-if (matchMedia('(display-mode: standalone)').matches) $('#pwaInfo').textContent = 'Running as an installed app.';
+window.addEventListener('appinstalled', () => { pwa.installed = true; pwa.prompt = null; showPwaInfo(); });
 if ('serviceWorker' in navigator && isSecureContext) {
   navigator.serviceWorker.register('sw.js').then(
-    () => { if (!matchMedia('(display-mode: standalone)').matches) $('#pwaInfo').textContent = 'Offline cache ready. Install from here or the browser menu.'; },
-    (err) => { $('#pwaInfo').textContent = 'Service worker unavailable: ' + err.message; },
+    () => { pwa.offline = 'Offline cache ready.'; showPwaInfo(); },
+    (err) => { pwa.offline = `Service worker unavailable: ${err.message.replace(/\.?$/, '.')}`; showPwaInfo(); },
   );
 } else {
-  $('#pwaInfo').textContent = 'Offline mode needs HTTPS or localhost.';
+  pwa.offline = 'Offline mode needs HTTPS or localhost.';
 }
+showPwaInfo();
