@@ -121,7 +121,7 @@ export const FACTORY = [
       f_type: 0, f_cut: 0.78, e1_a: 1.2, e1_d: 1, e1_s: 0.9, e1_r: 2.4, l1_rate: 0.1,
       dim_on: 1, dim_mix: 0.5, rev_on: 1, rev_size: 0.9, rev_mix: 0.45,
     },
-    matrix: [{ src: 'lfo1', dst: 'c_pos', amt: 0.25 }, { src: 'modwheel', dst: 'c_gspray', amt: 0 }, { src: 'macro1', dst: 'c_gsize', amt: -0.6 }],
+    matrix: [{ src: 'lfo1', dst: 'c_pos', amt: 0.25 }, { src: 'macro1', dst: 'c_gsize', amt: -0.6 }],
   },
   {
     name: 'Spectral Drift', tags: ['Pad', 'Texture'],

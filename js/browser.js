@@ -1,4 +1,6 @@
 // Preset browser: search, tag filters, factory/user sections.
+import { escapeHtml, trapDialog } from './ui.js';
+
 export const TAGS = ['Bass', 'Lead', 'Pad', 'Pluck', 'Keys', 'FX', 'Arp', 'Seq', 'Texture', 'Mono', 'Granular'];
 
 export function openBrowser({ presets, current, onLoad, onDelete, onEditTags }) {
@@ -36,8 +38,6 @@ export function openBrowser({ presets, current, onLoad, onDelete, onEditTags }) 
         ${p.factory ? '' : '<button class="btn sm" data-a="tags" title="Edit tags">Tags</button><button class="btn sm" data-a="del" title="Delete">✕</button>'}
       </div>`).join('') : '<div class="empty">No presets match.</div>';
   }
-  const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
   $('.br-search').addEventListener('input', (e) => { query = e.target.value; render(); });
   el.addEventListener('click', (e) => {
     const tag = e.target.closest('[data-t]');
@@ -47,15 +47,16 @@ export function openBrowser({ presets, current, onLoad, onDelete, onEditTags }) 
     const a = e.target.closest('[data-a]')?.dataset.a;
     const item = e.target.closest('.br-item');
     if (a === 'close') { close(); return; }
-    if (item && a === 'del') { onDelete(+item.dataset.i); render(); return; }
-    if (item && a === 'tags') { onEditTags(+item.dataset.i); render(); return; }
+    if (item && a === 'del') { Promise.resolve(onDelete(+item.dataset.i)).then(render); return; }
+    if (item && a === 'tags') { Promise.resolve(onEditTags(+item.dataset.i)).then(render); return; }
     // Only move the highlight: re-rendering would replace the element and swallow the dblclick.
     if (item) { onLoad(+item.dataset.i); list.querySelectorAll('.br-item').forEach((x) => x.classList.toggle('cur', x === item)); }
   });
   list.addEventListener('dblclick', (e) => { const item = e.target.closest('.br-item'); if (item && !e.target.closest('[data-a]')) { onLoad(+item.dataset.i); close(); } });
-  const onKey = (e) => { if (e.key === 'Escape') close(); e.stopPropagation(); };
+  const dialog = trapDialog(el, 'Preset browser', $('.br-search'));
+  const onKey = (e) => { if (e.key === 'Escape') close(); else dialog.onKey(e); e.stopPropagation(); };
   window.addEventListener('keydown', onKey, true);
   el.addEventListener('pointerdown', (e) => { if (e.target === el) close(); });
-  function close() { window.removeEventListener('keydown', onKey, true); el.remove(); }
+  function close() { window.removeEventListener('keydown', onKey, true); el.remove(); dialog(); }
   render();
 }

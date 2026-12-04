@@ -279,3 +279,20 @@ export function fromNorm(def, n) {
   if (def.step) v = Math.round(v / def.step) * def.step;
   return v;
 }
+
+// Human-readable section names, for undo labels and screen readers ("Osc A Detune").
+const SECTION = {
+  a: 'Osc A', b: 'Osc B', c: 'Osc C', sub: 'Sub', n: 'Noise', f: 'Filter 1', f2: 'Filter 2',
+  e1: 'Env 1', e2: 'Env 2', e3: 'Env 3', l1: 'LFO 1', l2: 'LFO 2', l3: 'LFO 3', l4: 'LFO 4',
+  v: 'Voice', g: 'Global', arp: 'Arp', seq: 'Sequencer', dist: 'Distortion', cho: 'Chorus',
+  pha: 'Phaser', dly: 'Delay', rev: 'Reverb', eq: 'EQ', cmp: 'Compressor', flt: 'Filter FX',
+  dim: 'Dimension', mb: 'Multiband',
+};
+export function paramLabel(id) {
+  const def = PARAMS[id];
+  if (!def) return id;
+  const sec = SECTION[id.split('_')[0]];
+  if (!sec || id === 'master' || /^m\d$/.test(id)) return def.label;
+  if (id.endsWith('_on')) return `${def.label} on/off`;
+  return `${sec} ${def.label}`;
+}

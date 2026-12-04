@@ -15,6 +15,7 @@ const CMASK = CBUF - 1;
 
 const LFO_DIVS = [32, 16, 8, 4, 2, 1, 0.5, 0.25, 0.125, 3, 1.5, 0.75, 0.375, 4 / 3, 2 / 3, 1 / 3, 1 / 6];
 const ARP_DIVS = [4, 2, 1, 0.5, 0.25, 0.125, 2 / 3, 1 / 3, 1 / 6, 0.75, 0.375];
+const SLIDE_TIME = 0.06;   // seconds: glide used by sequencer slides when Voice Glide is shorter
 const VOWELS = [[730, 1090, 2440], [530, 1840, 2480], [270, 2290, 3010], [570, 840, 2410], [300, 870, 2240]];
 
 const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
@@ -320,7 +321,9 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     this.gsrc = new Float32Array(this.SRC.length);
 
     // generator (arp / seq)
-    this.gen = { held: [], latched: [], phys: 0, running: false, step: 0, next: 0, offs: [], order: 0, mode: 0, lastLatchOff: true };
+    this.gen = { held: [], latched: [], phys: 0, running: false, step: 0, next: 0, offs: [], ons: [], slide: false, order: 0, mode: 0, lastLatchOff: true };
+    this.ext = { sync: false, running: false };   // external MIDI transport
+    this.freqs = null;   // microtuning: Float64Array(128) of Hz (NaN = unmapped key), null = 12-TET
     this.seq = [];
 
     // scratch
@@ -373,6 +376,15 @@ class SonvaltProcessor extends AudioWorkletProcessor {
       case 'sample': this.sample = { data: m.data, rate: m.rate }; break;
       case 'lfoPoints': this.lfoPts[m.idx] = m.points; break;
       case 'seq': this.seq = m.steps; break;
+      case 'tuning': this.freqs = m.freqs || null; break;
+      case 'transport': {
+        // External MIDI transport: with sync on, the arp/sequencer only runs while it plays.
+        const g = this.gen;
+        if (m.sync !== undefined) this.ext.sync = !!m.sync;
+        if (m.running !== undefined) this.ext.running = !!m.running;
+        if (m.restart && g.running) { g.step = 0; g.next = this.time; }
+        break;
+      }
       case 'noteOn': this.inNoteOn(m.note, m.vel, m.ch || 0); break;
       case 'noteOff': this.inNoteOff(m.note, m.ch || 0); break;
       case 'bend': this.bend = m.value; break;
@@ -428,7 +440,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
   genReset() {
     const g = this.gen;
     for (const o of g.offs) this.noteOff(o.note, 0);
-    g.offs = []; g.running = false; g.step = 0;
+    g.offs = []; g.ons = []; g.slide = false; g.running = false; g.step = 0;
     // pass still-held keys through when switching off
     if (!(this.P.arp_mode | 0)) { for (const h of g.held) this.noteOn(h.note, h.vel, 0); g.held = []; g.latched = []; g.phys = 0; }
   }
@@ -444,22 +456,38 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     const g = this.gen;
     if (!mode) return;
     const notes = this.genActiveNotes();
-    const shouldRun = notes.length > 0 || (mode === 2 && !!P.arp_latch);
+    let shouldRun = notes.length > 0 || (mode === 2 && !!P.arp_latch);
+    if (this.ext.sync && !this.ext.running) shouldRun = false;
     if (shouldRun && !g.running) { g.running = true; g.step = 0; g.next = this.time; }
     if (!shouldRun && g.running) {
       g.running = false;
       for (const o of g.offs) this.noteOff(o.note, 0);
       g.offs = [];
+      g.ons = [];
+      g.slide = false;
     }
+    // Three queues in time order: note-offs, delayed hits (ratchets) and the next step.
+    // Offs win ties so a retriggered note is released before it starts again.
     for (;;) {
-      let oi = -1, tOff = Infinity;
+      let oi = -1, tOff = Infinity, ni = -1, tOn = Infinity;
       for (let i = 0; i < g.offs.length; i++) if (g.offs[i].at < tOff) { tOff = g.offs[i].at; oi = i; }
+      for (let i = 0; i < g.ons.length; i++) if (g.ons[i].at < tOn) { tOn = g.ons[i].at; ni = i; }
       const tStep = g.running ? g.next : Infinity;
-      const t = Math.min(tOff, tStep);
+      const t = Math.min(tOff, tOn, tStep);
       if (t >= blockEnd) break;
-      if (tOff <= tStep) { this.noteOff(g.offs[oi].note, 0); g.offs.splice(oi, 1); }
+      if (tOff === t) { this.noteOff(g.offs[oi].note, 0); g.offs.splice(oi, 1); }
+      else if (tOn === t) { const h = g.ons[ni]; g.ons.splice(ni, 1); this.genHit(h.note, h.vel, h.at, h.len, false); }
       else this.genStep();
     }
+  }
+
+  /** Plays one generated note at time `at` and schedules its release `len` samples later. */
+  genHit(note, vel, at, len, slide) {
+    const g = this.gen;
+    const ex = g.offs.findIndex((o) => o.note === note);
+    if (ex >= 0) { this.noteOff(note, 0); g.offs.splice(ex, 1); }   // close an overlapping instance first
+    this.noteOn(note, vel, 0, slide);
+    g.offs.push({ note, at: at + Math.max(32, len) });
   }
 
   genStep() {
@@ -493,36 +521,49 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     } else {
       const steps = clamp(P.seq_steps | 0, 1, 32);
       const st = this.seq[g.step % steps];
-      if (st && st.notes && st.notes.length) {
+      const prob = st && st.prob != null ? clamp(st.prob, 0, 1) : 1;
+      if (st && st.notes && st.notes.length && (prob >= 1 || Math.random() < prob)) {
         const low = notes.length ? notes.reduce((m, h) => Math.min(m, h.note), 127) : 60;
         const kvel = notes.length ? notes[notes.length - 1].vel : 0.8;
         for (const off of st.notes) play.push({ note: clamp(low + off, 0, 127), vel: clamp((st.vel ?? 0.8) * (0.4 + 0.6 * kvel), 0.05, 1) });
       }
     }
-    for (const p of play) {
-      // close an overlapping instance first
-      const ex = g.offs.findIndex((o) => o.note === p.note);
-      if (ex >= 0) { this.noteOff(p.note, 0); g.offs.splice(ex, 1); }
-      this.noteOn(p.note, p.vel, 0);
-      g.offs.push({ note: p.note, at: now + Math.max(32, gate * stepLen * (gate >= 1 ? 0.999 : 1)) });
-    }
     const swingMul = g.step % 2 === 0 ? 1 + swing : 1 - swing;
-    g.next = now + stepLen * swingMul;
+    const thisLen = stepLen * swingMul;
+    const slideIn = g.slide;
+    g.slide = false;
+    if (play.length) {
+      const st = (P.arp_mode | 0) === 2 ? this.seq[g.step % clamp(P.seq_steps | 0, 1, 32)] : null;
+      const stepGate = st && st.gate != null ? clamp(st.gate, 0.02, 1) : gate;
+      const ratchet = st ? clamp(st.ratchet | 0 || 1, 1, 4) : 1;
+      const sub = thisLen / ratchet;
+      if (st && st.slide) {
+        // Hold into the next step (which glides from this note): release just after it starts.
+        g.slide = true;
+        for (const p of play) this.genHit(p.note, p.vel, now, thisLen + 64, slideIn);
+      } else {
+        const len = stepGate * sub * (stepGate >= 1 ? 0.999 : 1);
+        for (const p of play) this.genHit(p.note, p.vel, now, len, slideIn);
+        for (let k = 1; k < ratchet; k++) for (const p of play) g.ons.push({ note: p.note, vel: p.vel, at: now + k * sub, len });
+      }
+    }
+    g.next = now + thisLen;
     g.step++;
   }
 
   // ---------- voice management ----------
-  startVoice(v, note, vel, ch, glideFrom, legato) {
+  startVoice(v, note, vel, ch, glideFrom, legato, slide = false) {
     const P = this.P;
     const wasActive = v.active;
     v.note = note; v.target = note; v.vel = vel; v.held = true;
+    v.slideTime = slide && glideFrom != null ? Math.max(P.v_glide || 0, SLIDE_TIME) : 0;
     if (legato) { v.gate = true; return; }
     v.ch = ch;
     const cs = this.chState[ch & 15];
     v.vbend = P.g_mpe ? cs.bend : 0;
     v.press = P.g_mpe ? cs.press : 0;
     v.slide = cs.slide; v.slideSet = !!P.g_mpe && cs.slideSet;
-    v.pitch = P.v_glide > 0 && glideFrom != null ? (wasActive ? v.pitch : glideFrom) : note;
+    v.pitch = (P.v_glide > 0 || v.slideTime > 0) && glideFrom != null ? (wasActive ? v.pitch : glideFrom) : note;
     v.gate = true; v.active = true;
     v.age = this.counter++;
     v.rand = Math.random();
@@ -560,16 +601,19 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     for (const e of v.env) envRelease(e);
   }
 
-  noteOn(note, vel, ch) {
+  noteOn(note, vel, ch, slide = false) {
     const P = this.P;
+    if (this.freqs && !(this.freqs[note] > 0)) return;   // key left unmapped by the tuning
     const poly = Math.max(1, P.v_poly | 0);
     if (poly === 1) {
       const v = this.voices[0];
       this.monoStack = this.monoStack.filter((n) => n !== note);
       this.monoStack.push(note);
-      const legato = !!P.v_legato && v.active && v.gate;
-      if (legato) { v.target = note; v.note = note; v.held = true; v.ch = ch; }
-      else this.startVoice(v, note, vel, ch, this.lastNote, false);
+      const legato = (!!P.v_legato || slide) && v.active && v.gate;
+      if (legato) {
+        v.target = note; v.note = note; v.held = true; v.ch = ch;
+        v.slideTime = slide ? Math.max(P.v_glide || 0, SLIDE_TIME) : 0;
+      } else this.startVoice(v, note, vel, ch, this.lastNote, false, slide);
     } else {
       let v = null;
       for (let i = 0; i < poly; i++) if (!this.voices[i].active) { v = this.voices[i]; break; }
@@ -583,7 +627,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
         }
         v = best;
       }
-      this.startVoice(v, note, vel, ch, this.lastNote, false);
+      this.startVoice(v, note, vel, ch, this.lastNote, false, slide);
     }
     this.lastNote = note;
   }
@@ -636,6 +680,19 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     return rise > 0 ? Math.min(1, (t - dl) / rise) : 1;
   }
 
+  /** Frequency of a (fractional) note: 12-TET, or log-interpolated from the tuning table. */
+  noteHz(note) {
+    const t = this.freqs;
+    if (!t) return 440 * Math.pow(2, (note - 69) / 12);
+    if (note <= 0) return (t[0] || 8.18) * Math.pow(2, note / 12);
+    if (note >= 127) return (t[127] || 12543.85) * Math.pow(2, (note - 127) / 12);
+    const i = Math.floor(note), f = note - i;
+    const a = t[i], b = t[i + 1];
+    if (f === 0 || !(b > 0)) return a > 0 ? a : (b > 0 ? b : 440);
+    if (!(a > 0)) return b;
+    return a * Math.pow(b / a, f);
+  }
+
   // ---------- oscillator setup ----------
   setupWT(o, info, tbl, base, mod, idx, sr, os, fixedWt) {
     const P = this.P;
@@ -643,7 +700,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     if (!P[o + '_on'] || !tbl) return info;
     const g = (k) => (idx[k] >= 0 ? mod[idx[k]] : 0);
     const note = base + (P[o + '_oct'] | 0) * 12 + (P[o + '_semi'] | 0) + (P[o + '_fine'] || 0) / 100 + g(1) * 24;
-    const freq = 440 * Math.pow(2, (note - 69) / 12);
+    const freq = this.noteHz(note);
     const wt = fixedWt != null ? fixedWt : clamp01(P[o + '_wt'] + g(0));
     const level = clamp01(P[o + '_level'] + g(2));
     const pan = clamp((P[o + '_pan'] || 0) + g(3), -1, 1);
@@ -868,7 +925,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
 
     // glide
     if (v.pitch !== v.target) {
-      const g = P.v_glide || 0;
+      const g = v.slideTime > 0 ? v.slideTime : (P.v_glide || 0);
       if (g <= 0) v.pitch = v.target;
       else {
         v.pitch += (v.target - v.pitch) * (1 - Math.exp(-dt / (g / 4)));
@@ -898,7 +955,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
     if (P.c_on) {
       const cmode = P.c_mode | 0;
       const note = base + (P.c_oct | 0) * 12 + (P.c_semi | 0) + (P.c_fine || 0) / 100 + md('c_pitch') * 24;
-      const freq = 440 * Math.pow(2, (note - 69) / 12);
+      const freq = this.noteHz(note);
       const level = clamp01((P.c_level ?? 0.7) + md('c_level'));
       const pan = clamp((P.c_pan || 0) + md('c_pan'), -1, 1);
       v.cScan += (P.c_scan || 0) * dt * 0.5;
@@ -940,7 +997,7 @@ class SonvaltProcessor extends AudioWorkletProcessor {
 
     // sub
     const subOn = !!P.sub_on;
-    const subInc = subOn ? 440 * Math.pow(2, (base + (P.sub_oct | 0) * 12 - 69) / 12) / sr : 0;
+    const subInc = subOn ? this.noteHz(base + (P.sub_oct | 0) * 12) / sr : 0;
     const subShape = P.sub_shape | 0;
     const subLvl = subOn ? clamp01(P.sub_level + md('sub_level')) : 0;
     const subAng = (clamp(P.sub_pan || 0, -1, 1) + 1) * Math.PI / 4;
