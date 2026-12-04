@@ -1,10 +1,5 @@
 // Factory presets (partial overrides on top of defaults). First tag = category.
-const seqPattern = (spec) => {
-  // spec: array of [stepIndex, offsets[], vel]
-  const steps = Array.from({ length: 32 }, () => ({ notes: [], vel: 0.8 }));
-  for (const [i, notes, vel] of spec) steps[i] = { notes, vel: vel ?? 0.85 };
-  return steps;
-};
+import { seqPattern, LIBRARY } from './presets-library.js';
 
 export const FACTORY = [
   { name: 'Init', tags: ['Keys'], tables: { a: 'Basic Shapes', b: 'Basic Shapes' }, params: { a_wt: 0.5 }, matrix: [] },
@@ -265,4 +260,6 @@ export const FACTORY = [
     },
     matrix: [{ src: 'lfo1', dst: 'a_pitch', amt: 0.006 }, { src: 'lfo1', dst: 'b_pitch', amt: 0.006 }, { src: 'lfo1', dst: 'flt_cut', amt: 0.06 }],
   },
+
+  ...LIBRARY,
 ];
